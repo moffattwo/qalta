@@ -1,6 +1,6 @@
 // «Служебный работник»: складывает файлы программы в телефон, чтобы она открывалась без интернета.
 // При каждом изменении программы увеличивайте номер версии.
-const VERSION = 'qalta-1';
+const VERSION = 'qalta-3';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'core.js', 'store.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {

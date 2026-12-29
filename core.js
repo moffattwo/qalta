@@ -32,18 +32,88 @@ export function formatMoney(minor, currency) {
   return `${minor < 0 ? '−' : ''}${whole}${tail}\u00a0${CURRENCIES[currency]}`;
 }
 
-export function totals(accounts) {
-  const sum = {};
-  for (const a of accounts) sum[a.currency] = (sum[a.currency] ?? 0) + a.initial;
+// Операции: expense — расход, income — доход, transfer — перевод или обмен между своими,
+// adjust — поправка при сверке (amount может быть отрицательным).
+// Операции раньше даты начального остатка его не меняют: они в нём уже учтены.
+export function balance(account, operations) {
+  let sum = account.initial;
+  for (const o of operations) {
+    if (o.date < account.startDate) continue;
+    if (o.accountId === account.id) sum += o.kind === 'income' || o.kind === 'adjust' ? o.amount : -o.amount;
+    if (o.kind === 'transfer' && o.toAccountId === account.id) sum += o.toAmount;
+  }
   return sum;
+}
+
+// Тенге и доллары никогда не складываются вместе.
+export function totals(accounts, operations = []) {
+  const sum = {};
+  for (const a of accounts) sum[a.currency] = (sum[a.currency] ?? 0) + balance(a, operations);
+  return sum;
+}
+
+// Расходы за месяц «2026-12» по разделам. Переводы и поправки расходами не считаются.
+export function spending(data, month) {
+  const currency = Object.fromEntries(data.accounts.map((a) => [a.id, a.currency]));
+  const result = {};
+  for (const o of data.operations) {
+    if (o.kind !== 'expense' || !o.date.startsWith(month)) continue;
+    const row = (result[o.category] ??= {});
+    const c = currency[o.accountId];
+    row[c] = (row[c] ?? 0) + o.amount;
+  }
+  return result;
+}
+
+// ---------- Разделы (категории) ----------
+
+export const CATEGORIES = ['Продукты', 'Кафе', 'Такси', 'Транспорт', 'Билеты', 'Отель',
+  'Дом и связь', 'Здоровье', 'Одежда', 'Развлечения', 'Подписки', 'Другое'];
+
+// Порядок важен: «яндекс еда» должна проверяться раньше «яндекс go».
+const KEYWORDS = [
+  ['Кафе', ['кафе', 'cafe', 'coffee', 'кофе', 'ресторан', 'restaurant', 'glovo', 'wolt', 'яндекс еда', 'yandex eda', 'донер', 'пицц', 'pizza', 'burger', 'бургер', 'kfc', 'столов']],
+  ['Такси', ['такси', 'taxi', 'yandex go', 'яндекс go', 'indrive', 'indriver', 'uber']],
+  ['Транспорт', ['автобус', 'onay', 'метро', 'бензин', 'азс', 'helios', 'qazaq oil', 'парков']],
+  ['Билеты', ['билет', 'air astana', 'airastana', 'flyarystan', 'aviata', 'kaspi travel', 'авиа', 'жд ', 'railways']],
+  ['Отель', ['отель', 'hotel', 'гостиниц', 'хостел', 'hostel', 'booking', 'airbnb']],
+  ['Продукты', ['продукт', 'magnum', 'магнум', 'small', 'супермаркет', 'гастроном', 'минимаркет', 'galmart', 'анвар', 'рынок']],
+  ['Дом и связь', ['beeline', 'билайн', 'kcell', 'tele2', 'activ', 'altel', 'интернет', 'коммунал', 'аренда', 'квартплат']],
+  ['Здоровье', ['аптека', 'pharm', 'клиник', 'стоматолог', 'врач', 'анализ']],
+  ['Одежда', ['одежд', 'обув', 'zara', 'lc waikiki', 'waikiki']],
+  ['Развлечения', ['кино', 'kinopark', 'chaplin', 'боулинг', 'steam', 'playstation']],
+  ['Подписки', ['подписк', 'netflix', 'spotify', 'youtube', 'icloud', 'apple.com']],
+];
+
+export const normalizeTitle = (title) => String(title).toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+
+// Сначала то, что пользователь выбирал сам, потом словарь. Непонятно → null.
+export function guessCategory(title, rules = {}) {
+  const t = normalizeTitle(title);
+  if (!t) return null;
+  if (Object.hasOwn(rules, t)) return rules[t];
+  const padded = ` ${t} `;
+  const hit = KEYWORDS.find(([, words]) => words.some((w) =>
+    new RegExp(`[^a-zа-я]${w.replace('.', '\\.')}`).test(padded)));
+  return hit ? hit[0] : null;
+}
+
+// Запоминаем выбор, только если словарь сам бы так не решил.
+export function learn(rules, title, category) {
+  const t = normalizeTitle(title);
+  const next = { ...rules };
+  if (!t) return next;
+  delete next[t];
+  if (guessCategory(t) !== category) next[t] = category;
+  return next;
 }
 
 // ---------- Данные ----------
 
-export const SCHEMA = 1;
+export const SCHEMA = 2; // версия устройства записей
 
 export function emptyData() {
-  return { schema: SCHEMA, accounts: [], operations: [] };
+  return { schema: SCHEMA, accounts: [], operations: [], rules: {} };
 }
 
 export function checkData(data) {

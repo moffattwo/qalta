@@ -10,6 +10,14 @@ export const BANKS = [
   { id: 'cash', name: 'Наличные', color: '#f5c400' },
 ];
 
+// Кому можно быть должным: банки, Отбасы, другое или человек.
+export const LENDERS = [
+  ...BANKS.filter((b) => b.id !== 'cash'),
+  { id: 'otbasy', name: 'Отбасы банк', color: '#10b5b0' },
+  { id: 'other', name: 'Другая организация', color: '#8b8b93' },
+  { id: 'person', name: 'Человек', color: '#e0569b' },
+];
+
 export const CURRENCIES = { KZT: '₸', USD: '$' };
 
 // ---------- Деньги: только целые числа (тиыны и центы) ----------
@@ -39,7 +47,7 @@ export function balance(account, operations) {
   let sum = account.initial;
   for (const o of operations) {
     if (o.date < account.startDate) continue;
-    if (o.accountId === account.id) sum += o.kind === 'income' || o.kind === 'adjust' ? o.amount : -o.amount;
+    if (o.accountId === account.id) sum += ['income', 'adjust', 'collect'].includes(o.kind) ? o.amount : -o.amount;
     if (o.kind === 'transfer' && o.toAccountId === account.id) sum += o.toAmount;
   }
   return sum;
@@ -65,20 +73,46 @@ export function spending(data, month) {
   return result;
 }
 
+// ---------- Долги ----------
+// direction: owe — я должен, owed — мне должны. amount — остаток на момент записи.
+// Платежи: repay — я плачу, collect — мне возвращают. Расходом и доходом они не считаются.
+export function debtLeft(debt, operations) {
+  return operations.reduce((left, o) => (o.debtId === debt.id && o.date >= (debt.since ?? '') ? left - o.amount : left), debt.amount);
+}
+
+export function debtTotals(debts, operations, direction) {
+  const sum = {};
+  for (const d of debts) {
+    const left = Math.max(debtLeft(d, operations), 0);
+    if (d.direction === direction && left) sum[d.currency] = (sum[d.currency] ?? 0) + left;
+  }
+  return sum;
+}
+
+// Тот же день следующего месяца; если такого дня нет — последний день месяца.
+export function nextMonth(date, day = Number(date.slice(8))) {
+  const [y, m] = date.split('-').map(Number);
+  const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m, Math.min(day, last))).toISOString().slice(0, 10);
+}
+
+export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / DAY);
+
 // ---------- Разделы (категории) ----------
 
 export const CATEGORIES = ['Продукты', 'Кафе', 'Такси', 'Транспорт', 'Билеты', 'Отель',
-  'Дом и связь', 'Здоровье', 'Одежда', 'Развлечения', 'Подписки', 'Другое'];
+  'Дом и связь', 'Здоровье', 'Одежда', 'Развлечения', 'Подписки',
+  'Переводы людям', 'Кредиты', 'Комиссии', 'Другое'];
 
 // Порядок важен: «яндекс еда» должна проверяться раньше «яндекс go».
 const KEYWORDS = [
-  ['Кафе', ['кафе', 'cafe', 'coffee', 'кофе', 'ресторан', 'restaurant', 'glovo', 'wolt', 'яндекс еда', 'yandex eda', 'донер', 'пицц', 'pizza', 'burger', 'бургер', 'kfc', 'столов']],
-  ['Такси', ['такси', 'taxi', 'yandex go', 'яндекс go', 'indrive', 'indriver', 'uber']],
-  ['Транспорт', ['автобус', 'onay', 'метро', 'бензин', 'азс', 'helios', 'qazaq oil', 'парков']],
+  ['Кафе', ['кафе', 'cafe', 'coffee', 'кофе', 'ресторан', 'restaurant', 'glovo', 'wolt', 'яндекс еда', 'yandex eda', 'донер', 'askhana', 'асхана', 'popeyes', 'пицц', 'pizza', 'burger', 'бургер', 'kfc', 'столов']],
+  ['Такси', ['такси', 'taxi', 'yandex go', 'yandex.go', 'яндекс go', 'indrive', 'indriver', 'uber']],
+  ['Транспорт', ['автобус', 'onay', 'метро', 'бензин', 'азс', 'helios', 'qazaq oil', 'azs', 'metro', 'парков']],
   ['Билеты', ['билет', 'air astana', 'airastana', 'flyarystan', 'aviata', 'kaspi travel', 'авиа', 'жд ', 'railways']],
   ['Отель', ['отель', 'hotel', 'гостиниц', 'хостел', 'hostel', 'booking', 'airbnb']],
-  ['Продукты', ['продукт', 'magnum', 'магнум', 'small', 'супермаркет', 'гастроном', 'минимаркет', 'galmart', 'анвар', 'рынок']],
-  ['Дом и связь', ['beeline', 'билайн', 'kcell', 'tele2', 'activ', 'altel', 'интернет', 'коммунал', 'аренда', 'квартплат']],
+  ['Продукты', ['продукт', 'magnum', 'магнум', 'small', 'супермаркет', 'гастроном', 'supermarket', 'минимаркет', 'galmart', 'анвар', 'рынок']],
+  ['Дом и связь', ['beeline', 'билайн', 'kcell', 'tele2', 'activ', 'altel', 'интернет', 'коммунал', 'izi', 'транстелеком', 'казахтелеком', 'қазақтелеком', 'ерц', 'qazaqgaz', 'аренда', 'квартплат']],
   ['Здоровье', ['аптека', 'pharm', 'клиник', 'стоматолог', 'врач', 'анализ']],
   ['Одежда', ['одежд', 'обув', 'zara', 'lc waikiki', 'waikiki']],
   ['Развлечения', ['кино', 'kinopark', 'chaplin', 'боулинг', 'steam', 'playstation']],
@@ -110,10 +144,10 @@ export function learn(rules, title, category) {
 
 // ---------- Данные ----------
 
-export const SCHEMA = 2; // версия устройства записей
+export const SCHEMA = 3; // версия устройства записей
 
 export function emptyData() {
-  return { schema: SCHEMA, accounts: [], operations: [], rules: {} };
+  return { schema: SCHEMA, accounts: [], operations: [], rules: {}, debts: [] };
 }
 
 export function checkData(data) {

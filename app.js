@@ -3,8 +3,10 @@ import {
   BANKS, CURRENCIES, parseMoney, formatMoney, totals, emptyData,
   newKey, seal, openWithPassword, openWithLock, parseBackup, backupOverdue,
   balance, spending, guessCategory, learn, CATEGORIES, SCHEMA,
+  LENDERS, debtLeft, debtTotals, nextMonth, daysBetween,
 } from './core.js';
 import * as store from './store.js';
+import { parseStatement, planImport } from './statements.js';
 
 const root = document.getElementById('root');
 const LOCK_AFTER = 2 * 60_000;
@@ -279,13 +281,14 @@ const header = (title, back) => h('header', {},
 function operationRow(o) {
   const from = accountById(o.accountId);
   const to = o.kind === 'transfer' ? accountById(o.toAccountId) : null;
-  const sign = o.kind === 'expense' || (o.kind === 'adjust' && o.amount < 0) ? '−' : o.kind === 'transfer' ? '' : '+';
+  const debt = o.debtId ? debtById(o.debtId) : null;
+  const sign = o.kind === 'expense' || o.kind === 'repay' || (o.kind === 'adjust' && o.amount < 0) ? '−' : o.kind === 'transfer' ? '' : '+';
   const title = o.kind === 'transfer' ? `${accountName(from)} → ${accountName(to)}`
-    : o.kind === 'adjust' ? 'Сверка остатка' : o.title || o.category || 'Доход';
+    : o.kind === 'adjust' ? 'Сверка остатка' : debt ? `${o.kind === 'repay' ? 'Платёж' : 'Вернули'}: ${debtName(debt)}` : o.title || o.category || 'Доход';
   return h('li', {}, h('button', { type: 'button', class: 'op', onclick: () => operationForm(o) },
     h('span', { class: 'dots' }, dot(from.bank), to && dot(to.bank)),
     h('span', { class: 'grow' }, h('b', {}, title), h('small', {}, `${dateRu(o.date)} · ${accountName(from)}`)),
-    h('strong', { class: o.kind === 'income' ? 'plus' : '' }, sign + money(Math.abs(o.amount), from.currency))));
+    h('strong', { class: o.kind === 'income' || o.kind === 'collect' ? 'plus' : '' }, sign + money(Math.abs(o.amount), from.currency))));
 }
 
 const newestFirst = (list) => [...list].reverse().sort((a, b) => b.date.localeCompare(a.date));
@@ -297,6 +300,9 @@ function operationForm(op) {
   if (!accounts.length) return accountForm();
   if (op?.kind === 'adjust') {
     return confirmBox('Удалить поправку?', `Поправка при сверке от ${dateRu(op.date)}. Остаток пересчитается.`, 'Удалить', () => removeOperation(op));
+  }
+  if (op?.debtId) {
+    return confirmBox('Удалить платёж?', `Платёж от ${dateRu(op.date)}. Долг и остаток на счёте пересчитаются.`, 'Удалить', () => removeOperation(op));
   }
   const cash = accounts.find((a) => a.bank === 'cash');
   const options = accounts.map((a) => [a.id, accountName(a)]);
@@ -368,7 +374,10 @@ function operationForm(op) {
 
 async function removeOperation(op) {
   try {
-    await save({ ...session.data, operations: session.data.operations.filter((o) => o.id !== op.id) });
+    const operations = session.data.operations.filter((o) => o.id !== op.id);
+    // Платёж по долгу удалён — возвращаем прежнюю дату платежа.
+    const debts = (session.data.debts ?? []).map((d) => (d.id === op.debtId && op.prevDue ? { ...d, nextDate: op.prevDue } : d));
+    await save({ ...session.data, operations, debts });
     render();
   } catch (e) { notice('Не удалено', e.message); }
 }
@@ -380,6 +389,16 @@ function shiftMonth(month, step) {
   const [y, m] = month.split('-').map(Number);
   const d = new Date(y, m - 1 + step, 1);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function debtCard() {
+  const { debts = [], operations } = session.data;
+  const soon = debts.filter((d) => d.direction === 'owe' && dueText(d)?.urgent)
+    .sort((a, b) => a.nextDate.localeCompare(b.nextDate))[0];
+  return h('button', { type: 'button', class: 'card balance', onclick: () => go({ name: 'debts' }) },
+    h('span', {}, 'Осталось долгов  ›'),
+    h('strong', {}, sumText(debtTotals(debts, operations, 'owe'))),
+    soon && h('small', { class: 'late' }, `${debtName(soon)}. ${dueText(soon).text}`));
 }
 
 function homeScreen() {
@@ -395,7 +414,7 @@ function homeScreen() {
     h('button', { type: 'button', class: 'card balance', onclick: () => go({ name: 'accounts' }) },
       h('span', {}, 'У меня есть  ›'),
       (Object.keys(sum).length ? Object.entries(sum) : [['KZT', 0]]).map(([c, v]) => h('strong', {}, money(v, c)))),
-    h('div', { class: 'card muted' }, h('span', {}, 'Осталось долгов'), h('b', {}, 'Появится следующим шагом')),
+    debtCard(),
     h('button', {
       type: 'button', class: 'primary wide with-icon',
       onclick: () => notice('Обновить', 'Здесь будете загружать свои переводы: файл Banks.txt и выписки банков. Пока не работает: нужны примеры строк и выписок.'),
@@ -411,7 +430,7 @@ function homeScreen() {
       h('li', {}, h('button', { type: 'button', class: 'row', onclick: () => go({ name: 'category', category: name, month }) },
         h('span', { class: 'grow' }, h('b', {}, name)), h('strong', {}, sumText(value)), h('span', {}, '›'))))),
     recent.length > 0 && [h('h2', {}, 'Последние операции'), h('ul', { class: 'ops' }, recent.map(operationRow))],
-    hint('«+» внизу — записать расход, доход или перевод. Нажмите «У меня есть», чтобы увидеть счета, или раздел, чтобы увидеть траты.'),
+    hint('«+» внизу — записать расход вручную или загрузить выписку банка. Нажмите «У меня есть», чтобы увидеть счета, или раздел, чтобы увидеть траты.'),
   ];
 }
 
@@ -525,6 +544,287 @@ function accountScreen() {
   ];
 }
 
+// ---------- Долги ----------
+
+const lenderOf = (id) => LENDERS.find((l) => l.id === id);
+const lenderDot = (id) => h('span', { class: 'dot', style: `background:${lenderOf(id).color}`, title: lenderOf(id).name });
+const debtById = (id) => (session.data.debts ?? []).find((d) => d.id === id);
+const debtName = (d) => (d.lender === 'person' ? d.name : [d.name, lenderOf(d.lender).name].filter(Boolean).join(' · '));
+
+function dueText(debt) {
+  if (!debt.nextDate || debtLeft(debt, session.data.operations) <= 0) return null;
+  const days = daysBetween(today(), debt.nextDate);
+  if (days < 0) return { urgent: true, text: `Платёж просрочен: ${dateRu(debt.nextDate)}` };
+  return { urgent: days <= 7, text: `${days <= 7 ? 'Скоро платёж' : 'Платёж'}: ${dateRu(debt.nextDate)}` };
+}
+
+function debtForm(debt) {
+  const preview = h('span', {}, lenderDot(debt?.lender ?? 'halyk'));
+  const lender = select('lender', LENDERS.map((l) => [l.id, l.name]), debt?.lender ?? 'halyk');
+  const direction = select('direction', [['owe', 'Я должен'], ['owed', 'Мне должны']], debt?.direction ?? 'owe');
+  const name = h('input', { name: 'name', value: debt?.name ?? '', maxlength: 40 });
+  const nameLabel = h('span', {});
+  const sync = () => {
+    preview.replaceChildren(lenderDot(lender.value));
+    nameLabel.textContent = lender.value === 'person' ? 'Имя человека' : 'Что это (ипотека, кредит, рассрочка)';
+  };
+  lender.addEventListener('change', sync);
+  sync();
+  const used = debt && session.data.operations.some((o) => o.debtId === debt.id);
+
+  const box = dialog(debt ? 'Долг' : 'Новый долг', h('div', {},
+    form([
+      field('Кто', direction),
+      field('Банк или человек', h('span', { class: 'with-dot' }, preview, lender)),
+      h('label', { class: 'field' }, nameLabel, name),
+      field('Валюта', select('currency', Object.keys(CURRENCIES).map((c) => [c, `${c} ${CURRENCIES[c]}`]), debt?.currency ?? 'KZT')),
+      field(used ? 'Сумма долга до записанных платежей' : 'Сколько осталось выплатить', h('input', { name: 'amount', inputmode: 'decimal', value: amountText(debt?.amount) })),
+      field('Платёж в месяц (можно не писать)', h('input', { name: 'monthly', inputmode: 'decimal', value: amountText(debt?.monthly) })),
+      field('Дата следующего платежа (можно не писать)', h('input', { type: 'date', name: 'nextDate', value: debt?.nextDate ?? '' })),
+    ], 'Сохранить', async (f) => {
+      const title = noCardNumber(f.get('name').trim());
+      if (f.get('lender') === 'person' && !title) throw new Error('Напишите имя человека.');
+      if (used && (f.get('currency') !== debt.currency || f.get('direction') !== debt.direction)) {
+        throw new Error('По долгу уже есть платежи: валюту и «кто должен» менять нельзя.');
+      }
+      const nextDate = f.get('nextDate');
+      const next = {
+        id: debt?.id ?? crypto.randomUUID(), direction: f.get('direction'), lender: f.get('lender'), name: title,
+        currency: f.get('currency'), amount: readAmount(f.get('amount')), since: debt?.since ?? today(),
+        monthly: f.get('monthly').trim() ? readAmount(f.get('monthly')) : null,
+        nextDate, day: nextDate ? (nextDate === debt?.nextDate ? debt.day : Number(nextDate.slice(8))) : null,
+      };
+      const list = session.data.debts ?? [];
+      const debts = debt ? list.map((d) => (d.id === debt.id ? next : d)) : [...list, next];
+      await save({ ...session.data, schema: SCHEMA, debts });
+      box.dismiss();
+      render();
+    }),
+    debt && h('button', {
+      type: 'button', class: 'danger wide',
+      onclick: () => {
+        if (used) return notice('Долг не удалён', 'По нему есть платежи. Сначала удалите их.');
+        confirmBox('Удалить долг?', `${debtName(debt)} исчезнет из списка.`, 'Удалить', async () => {
+          try {
+            await save({ ...session.data, debts: session.data.debts.filter((d) => d.id !== debt.id) });
+            box.dismiss();
+            go({ name: 'debts' });
+          } catch (e) { notice('Не удалено', e.message); }
+        });
+      },
+    }, 'Удалить долг'),
+  ), [{ text: 'Отмена' }]);
+}
+
+function paymentForm(debt) {
+  const accounts = session.data.accounts.filter((a) => a.currency === debt.currency);
+  if (!accounts.length) return notice('Нет подходящего счёта', `Сначала добавьте счёт в валюте ${debt.currency}.`);
+  const owe = debt.direction === 'owe';
+  const left = debtLeft(debt, session.data.operations);
+  const account = select('accountId', accounts.map((a) => [a.id, accountName(a)]), accounts[0].id);
+  const box = dialog(owe ? 'Платёж по долгу' : 'Мне вернули', h('div', {},
+    form([
+      field('Сумма', h('input', { name: 'amount', inputmode: 'decimal', value: amountText(Math.min(debt.monthly ?? left, left)) })),
+      field(owe ? 'С какого счёта' : 'На какой счёт', account),
+      field('Дата', h('input', { type: 'date', name: 'date', value: today(), required: true })),
+    ], 'Записать', async (f) => {
+      const amount = readAmount(f.get('amount'));
+      if (amount > left) throw new Error(`Это больше остатка долга (${formatMoney(left, debt.currency)}).`);
+      if (!f.get('date')) throw new Error('Укажите дату.');
+      const op = { id: crypto.randomUUID(), kind: owe ? 'repay' : 'collect', debtId: debt.id, accountId: account.value, amount, date: f.get('date'), prevDue: debt.nextDate };
+      const debts = session.data.debts.map((d) => (d.id === debt.id && d.nextDate
+        ? { ...d, nextDate: nextMonth(d.nextDate, d.day) } : d));
+      await save({ ...session.data, schema: SCHEMA, debts, operations: [...session.data.operations, op] });
+      box.dismiss();
+      render();
+    })), [{ text: 'Отмена' }]);
+}
+
+function debtRow(d) {
+  const left = debtLeft(d, session.data.operations);
+  const due = dueText(d);
+  return h('li', {}, h('button', { type: 'button', class: 'row', onclick: () => go({ name: 'debt', debt: d.id }) },
+    lenderDot(d.lender),
+    h('span', { class: 'grow' }, h('b', {}, debtName(d)), due && h('small', { class: due.urgent ? 'late' : '' }, due.text)),
+    h('strong', {}, money(Math.max(left, 0), d.currency))));
+}
+
+function debtsScreen() {
+  const { debts = [], operations } = session.data;
+  const open = debts.filter((d) => debtLeft(d, operations) > 0);
+  const closed = debts.filter((d) => debtLeft(d, operations) <= 0);
+  const group = (title, direction) => {
+    const list = open.filter((d) => d.direction === direction);
+    return list.length > 0 && [h('h2', {}, title), h('ul', { class: 'list' }, list.map(debtRow))];
+  };
+  const owed = debtTotals(debts, operations, 'owed');
+  return [
+    header('Долги', { name: 'home' }),
+    h('section', { class: 'balance' }, h('span', {}, 'Я должен всего'),
+      h('strong', {}, sumText(debtTotals(debts, operations, 'owe'))),
+      Object.keys(owed).length > 0 && h('small', {}, `Мне должны: ${sumText(owed)}`)),
+    open.length === 0 && h('p', { class: 'empty' }, 'Открытых долгов нет.'),
+    group('Я должен', 'owe'),
+    group('Мне должны', 'owed'),
+    closed.length > 0 && [h('h2', {}, 'Закрытые'), h('ul', { class: 'list' }, closed.map(debtRow))],
+    h('button', { type: 'button', class: 'primary wide', onclick: () => debtForm() }, '+ Добавить долг или человека'),
+    hint('Добавьте кредит, ипотеку, рассрочку или человека. Нажмите на строку, чтобы записать платёж.'),
+  ];
+}
+
+function debtScreen() {
+  const debt = debtById(view.debt);
+  const left = debtLeft(debt, session.data.operations);
+  const due = dueText(debt);
+  const list = newestFirst(session.data.operations.filter((o) => o.debtId === debt.id));
+  return [
+    header(debtName(debt), { name: 'debts' }),
+    h('section', { class: 'balance' },
+      h('span', { class: 'with-dot' }, lenderDot(debt.lender), debt.direction === 'owe' ? 'Осталось выплатить' : 'Осталось получить'),
+      h('strong', {}, money(Math.max(left, 0), debt.currency)),
+      debt.monthly && h('small', {}, `Платёж в месяц: ${money(debt.monthly, debt.currency)}`),
+      due && h('p', { class: due.urgent ? 'late' : 'backup-date' }, due.text)),
+    h('div', { class: 'buttons' },
+      left > 0 && h('button', { type: 'button', class: 'primary', onclick: () => paymentForm(debt) }, debt.direction === 'owe' ? 'Записать платёж' : 'Мне вернули'),
+      h('button', { type: 'button', onclick: () => debtForm(debt) }, 'Изменить')),
+    h('ul', { class: 'ops' }, list.map(operationRow)),
+    hint('Платёж уменьшает долг и остаток на счёте. В расходы по разделам он не попадает. Проценты и комиссии, если хотите видеть их в расходах, записывайте отдельно.'),
+  ];
+}
+
+// ---------- Выписки банков ----------
+
+function addMenu() {
+  if (!session) return;
+  const box = dialog('Добавить', h('div', {},
+    h('button', { type: 'button', class: 'primary wide', onclick: () => { box.dismiss(); operationForm(); } }, 'Вручную'),
+    h('button', { type: 'button', class: 'wide', onclick: () => { box.dismiss(); statementMenu(); } }, 'Выписка банка (PDF)'),
+  ), [{ text: 'Отмена' }]);
+}
+
+async function readPdf(file) {
+  const lib = await import('./pdf.min.mjs');
+  lib.GlobalWorkerOptions.workerSrc = './pdf.worker.min.mjs';
+  const task = lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) });
+  try {
+    const doc = await task.promise;
+    const pages = [];
+    for (let n = 1; n <= doc.numPages; n++) {
+      const { items } = await (await doc.getPage(n)).getTextContent();
+      pages.push(items.filter((i) => i.str.trim()).map((i) => ({ x: i.transform[4], y: i.transform[5], s: i.str })));
+    }
+    return pages;
+  } finally { await task.destroy(); }
+}
+
+function statementMenu() {
+  const slot = (bank) => {
+    const input = h('input', {
+      type: 'file', accept: '.pdf,application/pdf', class: 'file',
+      onchange: async () => {
+        const file = input.files[0];
+        input.value = '';
+        if (!file) return;
+        const wait = dialog('Читаю выписку…', h('p', {}, 'Это может занять несколько секунд.'), []);
+        try {
+          const statement = parseStatement(await readPdf(file));
+          wait.dismiss();
+          box.dismiss();
+          if (statement.bank === bank.id) previewImport(statement);
+          else confirmBox('Это другой банк', `Вы выбрали место «${bank.name}», а это выписка ${bankOf(statement.bank).name}. Разобрать как ${bankOf(statement.bank).name}?`, 'Да, разобрать', () => previewImport(statement));
+        } catch (e) {
+          wait.dismiss();
+          const known = /^(Не узнаю|В выписке|Не получилось)/.test(e.message);
+          notice('Не получилось прочитать', known ? e.message : 'Это не похоже на PDF-выписку, или файл повреждён.');
+        }
+      },
+    });
+    return h('label', { class: 'button slot' }, dot(bank.id), bank.name, input);
+  };
+  const box = dialog('Выписка банка', h('div', {},
+    h('p', {}, 'Выберите банк и PDF-файл. Выписка читается только в телефоне.'),
+    BANKS.filter((b) => !['cash', 'alatau'].includes(b.id)).map(slot),
+    h('p', { class: 'empty' }, 'Alatau City: пока не читаю, нужен пример выписки.'),
+  ), [{ text: 'Отмена' }]);
+}
+
+// Список найденного на проверку. Пока не нажата «Добавить», ничего не меняется.
+function previewImport(statement) {
+  const plan = planImport(session.data, statement);
+  const { account, added } = plan;
+  const bank = bankOf(statement.bank);
+  if (!added.length) return notice('Всё уже записано', `В выписке ${bank.name} нет ничего нового.`);
+
+  const debts = (session.data.debts ?? []).filter((d) => d.direction === 'owe' && d.currency === account.currency);
+  const mortgage = debts.find((d) => d.lender === 'otbasy');
+  const picks = new Map(); // операция → выбранный раздел или долг
+  const touched = new Set();
+  for (const o of added) {
+    if (o.kind !== 'expense') continue;
+    picks.set(o, mortgage && /ЖилстройСбер|Отбасы/i.test(o.title) ? `debt:${mortgage.id}` : o.category);
+  }
+
+  const selects = new Map();
+  const options = [...CATEGORIES.map((c) => [c, c]), ...debts.map((d) => [`debt:${d.id}`, `Платёж по долгу: ${debtName(d)}`])];
+  const names = { transfer: 'между своими счетами', income: 'поступление' };
+  const rows = [...added].sort((a, b) => b.date.localeCompare(a.date)).map((o) => {
+    let choice = null;
+    if (o.kind === 'expense') {
+      choice = select(`c${selects.size}`, options, picks.get(o));
+      selects.set(o, choice);
+      // Один выбор действует на все такие же названия.
+      choice.addEventListener('change', () => {
+        for (const [other, el] of selects) {
+          if (other.title !== o.title) continue;
+          el.value = choice.value;
+          picks.set(other, choice.value);
+          touched.add(other);
+        }
+      });
+    }
+    const title = o.kind === 'transfer' ? 'Перевод' : o.title;
+    const sign = o.kind === 'income' ? '+' : o.kind === 'expense' ? '−' : '';
+    return h('li', {},
+      h('div', { class: 'preview-line' },
+        h('span', { class: 'grow' }, h('b', {}, title), h('small', {}, [dateRu(o.date), names[o.kind]].filter(Boolean).join(' · '))),
+        h('strong', { class: o.kind === 'income' ? 'plus' : '' }, sign + formatMoney(o.amount, account.currency))),
+      choice);
+  });
+
+  // Остаток на конец выписки: что говорит банк и что получится в записях.
+  const after = balance(account, [...plan.operations, ...added].filter((o) => o.date <= plan.last));
+  const match = statement.closing === null ? null
+    : after === statement.closing ? `Остаток сходится с выпиской: ${formatMoney(after, account.currency)}.`
+      : `По выписке остаток ${formatMoney(statement.closing, account.currency)}, а в записях получится ${formatMoney(after, account.currency)}. После добавления нажмите на счёте «Сверить остаток».`;
+
+  const box = dialog(`Выписка ${bank.name}`, h('div', {},
+    h('p', { class: 'with-dot' }, dot(bank.id), `${dateRu(plan.first)} — ${dateRu(plan.last)}`),
+    h('p', {}, `Новых операций: ${added.length}. Уже были записаны: ${plan.skipped}.${plan.isNew ? ` Счёт ${bank.name} будет создан.` : ''}`),
+    statement.foreign > 0 && h('p', { class: 'warn' }, `Операции не в тенге (${statement.foreign}) пока не читаю, они не добавятся.`),
+    match && h('p', { class: after === statement.closing ? '' : 'warn' }, match),
+    h('ul', { class: 'preview' }, rows),
+    form([], 'Добавить', async () => {
+      let { rules = {} } = session.data;
+      const ready = added.map((o) => {
+        const pick = picks.get(o);
+        if (!pick) return o;
+        if (pick.startsWith('debt:')) {
+          const { category, title, ...rest } = o;
+          return { ...rest, kind: 'repay', debtId: pick.slice(5) };
+        }
+        if (touched.has(o)) rules = learn(rules, o.title, pick);
+        return { ...o, category: pick };
+      });
+      const accounts = plan.isNew ? [...session.data.accounts, account]
+        : session.data.accounts.map((a) => (a.id === account.id ? account : a));
+      await save({ ...session.data, schema: SCHEMA, accounts, operations: [...plan.operations, ...ready], rules });
+      box.dismiss();
+      render();
+      notice('Добавлено', `Операций: ${ready.length}.`);
+    }),
+  ), [{ text: 'Отмена' }]);
+}
+
 // ---------- Копии ----------
 
 function copiesScreen() {
@@ -560,7 +860,7 @@ function copiesScreen() {
 // ---------- Общее ----------
 
 function render() {
-  const screens = { home: homeScreen, accounts: accountsScreen, account: accountScreen, category: categoryScreen, copies: copiesScreen };
+  const screens = { home: homeScreen, accounts: accountsScreen, account: accountScreen, category: categoryScreen, debts: debtsScreen, debt: debtScreen, copies: copiesScreen };
   const tabButton = (name, iconName, text) => h('button', {
     type: 'button', 'aria-current': view.name === name && 'page', 'aria-label': text,
     onclick: () => go({ name }),
@@ -569,7 +869,7 @@ function render() {
     h('main', {}, screens[view.name]()),
     h('nav', {},
       tabButton('home', 'home', 'Главная'),
-      h('button', { type: 'button', class: 'add', 'aria-label': 'Добавить операцию', onclick: () => operationForm() }, icon('plus')),
+      h('button', { type: 'button', class: 'add', 'aria-label': 'Добавить операцию', onclick: addMenu }, icon('plus')),
       tabButton('copies', 'restore', 'Копии')));
 }
 

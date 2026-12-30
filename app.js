@@ -8,6 +8,7 @@ import {
 import * as store from './store.js';
 import { advise, limitState, staleStatements, TONES } from './advice.js';
 import { parseStatement, planImport } from './statements.js';
+import { faceSupported, createFace, finishFace, facePassword } from './face.js';
 import { paymentList, dueLabel, monthReport } from './plans.js';
 import { parseNotifications, planNotifications } from './notifications.js';
 
@@ -123,6 +124,7 @@ async function enter(data, lock, envelope) {
   view = { name: 'home' };
   hidden = (await store.get('hidden')) ?? false;
   lastBackupAt = (await store.get('lastBackupAt')) ?? null;
+  faceOn = !!(await store.get('face'));
   let warning = null;
   if (data.accounts.length) {
     try { await store.autoSnapshots(envelope, lock, Date.now()); }
@@ -141,6 +143,43 @@ function lockApp() {
   session = null;
   document.querySelectorAll('dialog').forEach((d) => d.remove());
   start();
+}
+
+// ---------- Face ID ----------
+
+let faceOn = false;
+
+async function saveFace(face, password) {
+  await store.set('face', await finishFace(face, password));
+  faceOn = true;
+  render();
+  notice('Face ID включён', 'В следующий раз нажмите «Войти по Face ID». Пароль всё равно не забывайте: он нужен для копий.');
+}
+
+const faceError = (e) => (e.name === 'NotAllowedError' ? 'Face ID отменён.' : e.message);
+
+async function toggleFace() {
+  if (faceOn) {
+    await store.set('face', null);
+    faceOn = false;
+    render();
+    return;
+  }
+  const box = dialog('Включить Face ID', h('div', {},
+    h('p', {}, 'Открыть записи сможет тот, кто проходит Face ID или знает код вашего iPhone.'),
+    form(field('Ваш пароль Qalta', passwordInput('password', 'current-password')), 'Включить', async (f) => {
+      const password = f.get('password');
+      await openWithPassword(session.envelope, password); // проверяем, что пароль верный
+      let face;
+      try { face = await createFace(); } catch (e) { throw new Error(faceError(e)); }
+      box.dismiss();
+      if (face.secret) return saveFace(face, password).catch((e) => notice('Face ID не включён', faceError(e)));
+      // iPhone просит второе нажатие, чтобы показать Face ID ещё раз.
+      const again = dialog('Остался один шаг', h('button', { type: 'button', class: 'primary wide', onclick: async () => {
+        again.dismiss();
+        try { await saveFace(face, password); } catch (e) { notice('Face ID не включён', faceError(e)); }
+      } }, 'Подтвердить Face ID'), [{ text: 'Отмена' }]);
+    })), [{ text: 'Отмена' }]);
 }
 
 // ---------- Копия в «Файлы» и восстановление ----------
@@ -176,6 +215,7 @@ function confirmRestore(envelope, data, lock) {
     try {
       if (session) await store.addSnapshot('before', session.envelope, session.lock, Date.now());
       await store.set('vault', envelope);
+      await store.set('face', null);
       await enter(data, lock, envelope);
     } catch (e) { notice('Не получилось восстановить', e.message); }
   };
@@ -220,7 +260,7 @@ function setupScreen() {
     h('p', {}, 'Придумайте пароль. Им шифруются ваши записи.'),
     h('p', { class: 'warn' }, 'Забытый пароль восстановить нельзя. Запишите его в надёжном месте.'),
     form([
-      field('Пароль (не короче 6 знаков)', passwordInput('a', 'new-password')),
+      field('Пароль (не короче 3 знаков)', passwordInput('a', 'new-password')),
       field('Пароль ещё раз', passwordInput('b', 'new-password')),
     ], 'Создать', async (f) => {
       if (f.get('a').length < 3) throw new Error('Пароль слишком короткий.');
@@ -235,14 +275,26 @@ function setupScreen() {
     hint('Здесь создаётся пароль. Если у вас уже есть файл копии, нажмите «Восстановить из файла».'));
 }
 
-function unlockScreen(envelope) {
+function unlockScreen(envelope, face) {
+  const error = h('p', { class: 'warn', role: 'alert' });
+  const byFace = face && faceSupported() && h('button', { type: 'button', class: 'primary wide', onclick: async () => {
+    error.textContent = '';
+    try {
+      const password = await facePassword(face);
+      const { data, lock } = await openWithPassword(envelope, password);
+      await enter(data, lock, envelope);
+    } catch (e) {
+      error.textContent = e.name === 'NotAllowedError' ? 'Face ID отменён. Можно войти паролем.' : 'Face ID не подошёл. Войдите паролем и включите Face ID заново.';
+    }
+  } }, 'Войти по Face ID');
   return h('main', { class: 'entry' },
     h('h1', {}, 'Qalta'),
+    byFace, byFace && error,
     form(field('Пароль', passwordInput('password', 'current-password')), 'Войти', async (f) => {
       const { data, lock } = await openWithPassword(envelope, f.get('password'));
       await enter(data, lock, envelope);
     }),
-    hint('Введите свой пароль, чтобы открыть записи.'));
+    hint(byFace ? 'Нажмите «Войти по Face ID» или введите пароль.' : 'Введите свой пароль, чтобы открыть записи.'));
 }
 
 // ---------- Общее для экранов ----------
@@ -1287,6 +1339,7 @@ function moreScreen() {
       item('Обновить переводы', 'Banks.txt или буфер обмена', updateMenu),
       item('Выписка банка', 'PDF из приложения банка', statementMenu),
       item('Лимиты и разделы', 'Сколько тратить в месяц', () => go({ name: 'limits' })),
+      faceSupported() && item(faceOn ? 'Выключить Face ID' : 'Включить Face ID', 'Вход без пароля', toggleFace),
       item('Отчёт за месяц', 'Куда ушли деньги', () => go({ name: 'report' })),
       item('Копии', 'Сохранить и восстановить', () => go({ name: 'copies' }))),
     hint('Здесь то, что нужно не каждый день.'),
@@ -1346,7 +1399,7 @@ function render() {
 async function start() {
   try {
     const envelope = await store.get('vault');
-    root.replaceChildren(envelope ? unlockScreen(envelope) : setupScreen());
+    root.replaceChildren(envelope ? unlockScreen(envelope, await store.get('face')) : setupScreen());
   } catch {
     root.replaceChildren(h('main', {}, h('p', {}, 'Не получилось открыть хранилище телефона. Закройте приложение и откройте снова.')));
   }

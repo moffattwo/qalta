@@ -96,17 +96,30 @@ export function nextMonth(date, day = Number(date.slice(8))) {
   return new Date(Date.UTC(y, m, Math.min(day, last))).toISOString().slice(0, 10);
 }
 
+// Что заработано у брокера: сколько стоит сейчас плюс дивиденды минус комиссии и вложенное.
+export const brokerResult = (b) => b.value + b.dividends - b.fees - b.invested;
+
 export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / DAY);
 
 // ---------- Разделы (категории) ----------
 
 export const CATEGORIES = ['Продукты', 'Кафе', 'Такси', 'Транспорт', 'Билеты', 'Отель',
   'Дом и связь', 'Здоровье', 'Одежда', 'Развлечения', 'Подписки',
+  'Кофе', 'Маркетплейсы', 'Красота', 'Спорт', 'Учёба', 'Подарки',
   'Переводы людям', 'Кредиты', 'Комиссии', 'Другое'];
+
+// Свои разделы пользователя стоят перед «Другое».
+export const categoriesOf = (data) => [...CATEGORIES.slice(0, -1), ...(data.custom ?? []), 'Другое'];
 
 // Порядок важен: «яндекс еда» должна проверяться раньше «яндекс go».
 const KEYWORDS = [
-  ['Кафе', ['кафе', 'cafe', 'coffee', 'кофе', 'ресторан', 'restaurant', 'glovo', 'wolt', 'яндекс еда', 'yandex eda', 'донер', 'askhana', 'асхана', 'popeyes', 'пицц', 'pizza', 'burger', 'бургер', 'kfc', 'столов']],
+  ['Кофе', ['coffee', 'кофе']],
+  ['Маркетплейсы', ['ozon', 'озон', 'kaspi.kz', 'wildberries', 'aliexpress']],
+  ['Спорт', ['спорт', 'фитнес', 'fitness', 'gym']],
+  ['Красота', ['барбер', 'barber', 'beauty', 'салон красоты', 'космет']],
+  ['Учёба', ['skillshare', 'coursera', 'udemy', 'academy', 'курсы', 'школ']],
+  ['Подарки', ['цветы', 'flower', 'подар']],
+  ['Кафе', ['кафе', 'cafe', 'ресторан', 'restaurant', 'glovo', 'wolt', 'яндекс еда', 'yandex eda', 'донер', 'askhana', 'асхана', 'popeyes', 'пицц', 'pizza', 'burger', 'бургер', 'kfc', 'столов']],
   ['Такси', ['такси', 'taxi', 'yandex go', 'yandex.go', 'яндекс go', 'indrive', 'indriver', 'uber']],
   ['Транспорт', ['автобус', 'onay', 'метро', 'бензин', 'азс', 'helios', 'qazaq oil', 'azs', 'metro', 'парков']],
   ['Билеты', ['билет', 'air astana', 'airastana', 'flyarystan', 'aviata', 'kaspi travel', 'авиа', 'жд ', 'railways']],

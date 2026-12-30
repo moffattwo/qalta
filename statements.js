@@ -145,9 +145,13 @@ function forte(pages) {
       if (!sum) continue;
       const text = blockAt(details, anchor.y);
       const type = blockAt(types, anchor.y);
+      // Под суммой в тенге — сколько это было в валюте покупки: «(47.88 USD)».
+      const fx = page.filter((i) => i.x > 90 && i.x < 200 && Math.abs(i.y - anchor.y) < 9)
+        .map((i) => /^\((\d[\d.]*) ([A-Z]{3})\)$/.exec(i.s.trim())).find(Boolean);
       const incomingFrom = /перевода от (.+)$/.exec(text)?.[1];
       rows.push({
         date: isoDate(anchor.s), amount: amountOf(sum.s),
+        ...(fx && { original: { amount: amountOf(fx[1]), currency: fx[2] } }),
         title: incomingFrom ?? (type === 'Покупка' ? text.split(',')[0] : type),
         mcc: /MCC: (\d{4})/.exec(text)?.[1],
         person: type === 'Перевод',
@@ -166,12 +170,14 @@ export function parseStatement(pages) {
   if (!bank) throw new Error('Не узнаю эту выписку. Пока читаю Kaspi, Halyk, Freedom и Forte.');
   const result = PARSERS[bank](pages);
   // Только тенге: для других валют нужен пример такой выписки.
-  const foreign = result.rows.filter((r) => r.currency && r.currency !== result.currency).length;
+  const foreignRows = result.rows.filter((r) => r.currency && r.currency !== result.currency)
+    .map((r) => ({ date: r.date, amount: r.amount, currency: r.currency, title: noLongNumbers(r.title).slice(0, 60) }));
+  const foreign = foreignRows.length;
   result.rows = result.rows.filter((r) => !r.currency || r.currency === result.currency)
     .map((r) => ({ ...r, title: noLongNumbers(r.title).slice(0, 60) }));
   if (!result.rows.length) throw new Error('В выписке не нашлось операций. Возможно, банк изменил её вид.');
   if (result.rows.some((r) => r.amount === null)) throw new Error('Не получилось прочитать одну из сумм. Ничего не добавлено.');
-  return { bank, foreign, ...result };
+  return { bank, foreign, foreignRows, ...result };
 }
 
 // ---------- Что добавить в записи ----------
@@ -200,53 +206,70 @@ export function planImport(data, statement, newId = () => crypto.randomUUID()) {
 
   let account = existing ?? { id: newId(), bank, currency, name: '', initial: opening, startDate: first };
   // Выписка начинается раньше счёта — переносим начало счёта назад.
-  if (existing && first < existing.startDate) account = { ...existing, initial: opening, startDate: first };
+  if (existing && statement.source !== 'notification' && (first < existing.startDate || (existing.guessed && first === existing.startDate))) {
+    const { guessed, ...rest } = existing;
+    account = { ...rest, initial: opening, startDate: first };
+  }
 
   // Что уже записано (вручную, из уведомлений или прошлой выписки), не добавляем снова.
-  const known = new Map();
-  for (const o of data.operations) {
-    const e = effect(o, account.id);
-    if (e) known.set(e.join('|'), (known.get(e.join('|')) ?? 0) + 1);
-  }
-  const has = (date, amount) => {
-    const key = `${date}|${amount}`;
-    if (!known.get(key)) return false;
-    known.set(key, known.get(key) - 1);
-    return true;
+  const source = statement.source ?? 'statement';
+  const pool = data.operations.map((o) => ({ o, e: effect(o, account.id), used: false })).filter((x) => x.e);
+  const take = (date, amount) => {
+    const found = pool.find((x) => !x.used && x.e[0] === date && x.e[1] === amount);
+    if (found) found.used = true;
+    return found;
+  };
+  // Сначала все точные совпадения, чтобы «похожие» их не заняли.
+  const exact = rows.map((r) => ({ fee: Boolean(r.fee) && take(r.date, -r.fee), main: r.amount ? take(r.date, r.amount) : undefined }));
+  // Та же сумма в соседние дни из другого источника — возможно, та же операция.
+  const near = (date, amount) => {
+    const found = pool.find((x) => !x.used && x.e[1] === amount && x.o.kind !== 'adjust' && x.o.source !== source
+      && x.e[0] >= shift(date, -2) && x.e[0] <= shift(date, 2));
+    if (found) found.used = true;
+    return found?.e[0];
   };
 
-  let operations = [...data.operations];
+  // Покупка уже записана в тенге (из уведомления или руками) — дописываем ей сумму в валюте.
+  const fx = new Map(rows.flatMap((r, i) => (r.original && exact[i].main ? [[exact[i].main.o, r.original]] : [])));
+  let operations = data.operations.map((o) => (fx.has(o) ? { ...o, original: fx.get(o) } : o));
   const added = [];
   let skipped = 0;
-  const base = (date) => ({ id: newId(), accountId: account.id, date, source: 'statement' });
-  for (const r of rows) {
+  const base = (date) => ({ id: newId(), accountId: account.id, date, source });
+  rows.forEach((r, index) => {
     if (r.fee) {
-      if (has(r.date, -r.fee)) skipped++;
-      else added.push({ ...base(r.date), kind: 'expense', amount: r.fee, title: 'Комиссия банка', category: 'Комиссии' });
+      if (exact[index].fee) skipped++;
+      else {
+        const maybe = near(r.date, -r.fee);
+        added.push({ ...base(r.date), kind: 'expense', amount: r.fee, title: 'Комиссия банка', category: 'Комиссии', ...(maybe && { maybe }) });
+      }
     }
-    if (!r.amount) continue;
-    if (has(r.date, r.amount)) { skipped++; continue; }
+    if (!r.amount) return;
+    if (exact[index].main) { skipped++; return; }
+    const maybe = near(r.date, r.amount);
     const amount = Math.abs(r.amount);
     const out = r.amount < 0;
 
     // Вторая сторона перевода между своими счетами уже есть в записях?
-    const pair = r.own && operations.find((o) => o.own && o.accountId !== account.id && o.amount === amount
+    const pair = !maybe && r.own && operations.find((o) => o.own && o.accountId !== account.id && o.amount === amount
       && o.kind === (out ? 'income' : 'expense') && o.date >= shift(r.date, -1) && o.date <= shift(r.date, 1)
       && data.accounts.find((a) => a.id === o.accountId)?.currency === currency);
     if (pair) {
       const [from, to] = out ? [{ accountId: account.id, date: r.date }, pair] : [pair, { accountId: account.id, date: r.date }];
       operations = operations.filter((o) => o !== pair);
-      added.push({ id: newId(), kind: 'transfer', accountId: from.accountId, toAccountId: to.accountId, amount, toAmount: amount, date: from.date, toDate: to.date, source: 'statement' });
-      continue;
+      added.push({ id: newId(), kind: 'transfer', accountId: from.accountId, toAccountId: to.accountId, amount, toAmount: amount, date: from.date, toDate: to.date, source, ...(r.time && { time: r.time }) });
+      return;
     }
 
     const op = { ...base(r.date), kind: out ? 'expense' : 'income', amount, title: r.title };
+    if (r.time) op.time = r.time;
+    if (r.original) op.original = r.original;
     if (r.own) op.own = true;
     if (out) {
       op.category = data.rules?.[r.title.toLowerCase()] ?? guessCategory(r.title, data.rules) ?? MCC[r.mcc]
         ?? (/кредит|ЖилстройСбер|Отбасы/i.test(r.title) ? 'Кредиты' : r.person || r.own ? 'Переводы людям' : 'Другое');
     }
+    if (maybe) op.maybe = maybe;
     added.push(op);
-  }
+  });
   return { account, isNew: !existing, operations, added, skipped, first, last };
 }
